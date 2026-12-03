@@ -4,18 +4,25 @@
 // dynamic program over block placements (which cells can be filled, which
 // can be empty, over all placements the line's known cells allow).
 // Deductions are propagated across rows and columns to a fixed point.
-// When propagation stalls, the solver probes: each unknown cell is tried
-// both ways on a copy, a value that contradicts is ruled out, and cells
-// both trials agree on are kept. When probing also stalls, it guesses the
-// first unknown cell of the most constrained line (fewest unknowns),
+// When propagation stalls, the solver probes: unknown cells, most
+// constrained first, are tried both ways; a value that contradicts is
+// ruled out, and cells both trials agree on are kept. When probing also
+// stalls, it guesses an unknown cell of the most constrained lines,
 // propagates and probes again, and backtracks on contradiction,
-// depth-first, filled before empty.
+// depth-first. If the first search runs out of budget, a second search
+// restarts from the root deductions with the opposite value order and a
+// different branching rule.
 //
-// Everything is deterministic: fixed iteration orders everywhere, and the
-// work is bounded by a budget counted in line solves, never by the clock,
-// so two executions write identical bytes. A puzzle the budget cannot
-// finish is answered with its propagated partial grid (unknown cells
-// empty), which is well formed and simply earns nothing.
+// Every grid change is recorded on a trail, so a trial or a search
+// branch is undone by restoring the trailed cells to unknown instead of
+// copying the whole grid; probing and branching cost in proportion to
+// the cells they actually touch.
+//
+// Everything is deterministic: fixed iteration orders everywhere, and
+// the work is bounded by budgets counted in line solves, never by the
+// clock, so two executions write identical bytes. A puzzle the budget
+// cannot finish is answered with its propagated partial grid (unknown
+// cells empty), which is well formed and simply earns nothing.
 //
 // Run locally on the kit's practice set:
 //   mkdir -p out && MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
@@ -27,21 +34,28 @@ const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
 
-// Line solves one puzzle may spend across propagation, probing and
-// search, by the puzzle's area: the drawn tiers top out at 50 a side
-// (2,500 cells), where probing and search are effective and get a
-// generous budget, and at 60 to 70 a side (3,600+ cells), where drawn
-// puzzles resist both and a smaller budget keeps four of them from
-// eating the whole set's wall. One line solve is microseconds of work,
-// so even every puzzle spending its full budget stays far inside the
-// wall; ordinary puzzles use a fraction of theirs.
+// Line-solve budgets per puzzle, by area. The drawn tiers: small
+// puzzles (at most 30 a side) finish in propagation or a short search
+// and never need much; the 40-to-50 tier is where search pays, so it
+// gets the deep budget; the 60-to-70 tier (3,600+ cells) sits in the
+// density regime where drawn puzzles resist probing and search alike,
+// so it gets a shallow budget — propagation, probing while the unknown
+// region is small, a brief search — and the set's time goes to the
+// tier that can use it. A set-level cap backstops the sum.
 function lineBudget(puzzle) {
-  return puzzle.width * puzzle.height > 3000 ? 45000 : 150000;
+  const area = puzzle.width * puzzle.height;
+  if (area > 3000) return 15000;
+  if (area > 1200) return 320000;
+  return 60000;
 }
+const SET_BUDGET = 900000;
 
 // Probing is quadratic in the unknown cells, so below the root it runs
-// only once the unknown region is small; the root always probes.
-const PROBE_UNKNOWN_LIMIT = 300;
+// only once the unknown region is small, and at the root only when the
+// region is not enormous (the largest tier starts with thousands of
+// unknowns, where a probing pass cannot pay for itself).
+const PROBE_UNKNOWN_LIMIT = 350;
+const ROOT_PROBE_LIMIT = 2600;
 
 // ---------------------------------------------------------------- puzzles
 
@@ -178,22 +192,39 @@ function solveLine(cells, n, clue, out) {
 
 // ------------------------------------------------------------ propagation
 //
-// A solver state for one puzzle: the grid plus reusable work buffers.
-// Lines are numbered 0..height-1 (rows) then height..height+width-1
-// (columns); propagation keeps a stack of lines whose cells changed.
+// A solver state for one puzzle: the grid, reusable work buffers and a
+// trail of every cell the current line of reasoning has set. Lines are
+// numbered 0..height-1 (rows) then height..height+width-1 (columns);
+// propagation keeps a stack of lines whose cells changed. Propagation
+// only ever turns UNKNOWN cells into FILLED or EMPTY, so undoing to a
+// trail mark is just setting the trailed cells back to UNKNOWN.
 
-function makeState(puzzle) {
+function makeState(puzzle, allowance) {
   const { width, height } = puzzle;
   return {
     puzzle,
     grid: new Int8Array(width * height),
+    trail: new Int32Array(width * height),
+    trailLen: 0,
     lineBuf: new Int8Array(Math.max(width, height)),
     lineOut: new Int8Array(Math.max(width, height)),
     stack: new Int32Array(width + height),
     queued: new Uint8Array(width + height),
     spent: 0,
-    budget: lineBudget(puzzle),
+    budget: Math.min(lineBudget(puzzle), allowance),
+    hitCap: false,
   };
+}
+
+// Set an UNKNOWN cell, recording it on the trail.
+function setCell(st, idx, value) {
+  st.trail[st.trailLen++] = idx;
+  st.grid[idx] = value;
+}
+
+// Undo every cell set since the trail held `mark` entries.
+function undo(st, mark) {
+  while (st.trailLen > mark) st.grid[st.trail[--st.trailLen]] = UNKNOWN;
 }
 
 // Propagate line deductions on st.grid, starting from the given dirty
@@ -238,6 +269,7 @@ function propagate(st, dirty) {
       for (let y = 0; y < H; y++) buf[y] = grid[y * W + x];
     }
     if (++st.spent > st.budget) {
+      st.hitCap = true;
       drain();
       return 'over';
     }
@@ -249,7 +281,7 @@ function propagate(st, dirty) {
       const base = id * W;
       for (let x = 0; x < W; x++) {
         if (out[x] !== buf[x]) {
-          grid[base + x] = out[x];
+          setCell(st, base + x, out[x]);
           push(H + x);
         }
       }
@@ -257,7 +289,7 @@ function propagate(st, dirty) {
       const x = id - H;
       for (let y = 0; y < H; y++) {
         if (out[y] !== buf[y]) {
-          grid[y * W + x] = out[y];
+          setCell(st, y * W + x, out[y]);
           push(y);
         }
       }
@@ -299,69 +331,135 @@ function countUnknown(grid) {
   return n;
 }
 
+// Unknown-cell counts of every row and column, in one pass.
+function lineUnknowns(puzzle, grid) {
+  const { width: W, height: H } = puzzle;
+  const rowU = new Int32Array(H);
+  const colU = new Int32Array(W);
+  for (let y = 0; y < H; y++) {
+    const base = y * W;
+    for (let x = 0; x < W; x++) {
+      if (grid[base + x] === UNKNOWN) {
+        rowU[y]++;
+        colU[x]++;
+      }
+    }
+  }
+  return { rowU, colU };
+}
+
 // ---------------------------------------------------------------- probing
 //
-// One probing pass over the grid (at a propagation fixed point), repeated
-// until a full pass forces nothing: every unknown cell is set filled on a
-// copy of the grid and propagated, then set empty and propagated. A value
-// whose trial contradicts is impossible, so the other value (and its
-// propagated grid) is kept; cells both trials settle the same way are
-// kept too and propagated. Returns propagate's status vocabulary.
+// One probing pass over the grid (at a propagation fixed point),
+// repeated until a full pass forces nothing: every unknown cell, most
+// constrained (fewest unknowns in its row plus its column) first, is
+// set filled on the trail and propagated, then set empty and
+// propagated. A value whose trial contradicts is impossible, so the
+// other trial's grid is kept whole; cells both trials settle the same
+// way are kept too and propagated. A trial's assignments are exactly
+// its trail segment, so no grid copies are made. Returns propagate's
+// status vocabulary.
 
 function probe(st) {
   const { width: W, height: H } = st.puzzle;
   const grid = st.grid;
   for (let moved = true; moved; ) {
     moved = false;
-    for (let cell = 0; cell < grid.length; cell++) {
+    const { rowU, colU } = lineUnknowns(st.puzzle, grid);
+    const cells = [];
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] === UNKNOWN) cells.push(i);
+    }
+    cells.sort((a, b) => {
+      const ka = rowU[(a / W) | 0] + colU[a % W];
+      const kb = rowU[(b / W) | 0] + colU[b % W];
+      return ka - kb || a - b;
+    });
+    for (const cell of cells) {
       if (grid[cell] !== UNKNOWN) continue;
       const row = (cell / W) | 0;
       const col = cell % W;
-      const snap = grid.slice();
+      const mark = st.trailLen;
 
-      grid[cell] = FILLED;
+      setCell(st, cell, FILLED);
       const s1 = propagate(st, [row, H + col]);
       if (s1 === 'over') {
-        grid.set(snap);
+        undo(st, mark);
         return 'over';
       }
-      const g1 = s1 === 'contradiction' ? null : grid.slice();
-      grid.set(snap);
-      if (s1 === 'solved') {
-        grid.set(g1);
-        return 'solved';
+      if (s1 === 'solved') return 'solved';
+      let a1 = null;
+      if (s1 === 'stuck') {
+        // Trial 1's assignments: the trail segment since the mark,
+        // with the values the grid now holds for them.
+        a1 = [];
+        for (let t = mark; t < st.trailLen; t++) {
+          const idx = st.trail[t];
+          a1.push(idx, grid[idx]);
+        }
+      }
+      undo(st, mark);
+      if (s1 === 'contradiction') {
+        // Filled is impossible: keep the empty trial whole.
+        setCell(st, cell, EMPTY);
+        const s2 = propagate(st, [row, H + col]);
+        if (s2 === 'over') {
+          undo(st, mark);
+          return 'over';
+        }
+        if (s2 === 'contradiction') return 'contradiction';
+        if (s2 === 'solved') return 'solved';
+        moved = true;
+        continue;
       }
 
-      grid[cell] = EMPTY;
+      setCell(st, cell, EMPTY);
       const s2 = propagate(st, [row, H + col]);
       if (s2 === 'over') {
-        grid.set(snap);
+        undo(st, mark);
         return 'over';
       }
-      const g2 = s2 === 'contradiction' ? null : grid.slice();
-      grid.set(snap);
-
-      if (s1 === 'contradiction' && s2 === 'contradiction') return 'contradiction';
-      if (s1 === 'contradiction' || s2 === 'contradiction') {
-        // The surviving trial's grid is already propagated to a fixed
-        // point under the forced value: keep it whole.
-        grid.set(s1 === 'contradiction' ? g2 : g1);
-        if ((s1 === 'contradiction' ? s2 : s1) === 'solved') return 'solved';
+      if (s2 === 'solved') return 'solved';
+      if (s2 === 'contradiction') {
+        // Empty is impossible: restore trial 1's grid whole (it was a
+        // propagation fixed point, so reapplying its assignments is
+        // the whole of it).
+        undo(st, mark);
+        for (let t = 0; t < a1.length; t += 2) setCell(st, a1[t], a1[t + 1]);
         moved = true;
         continue;
       }
 
       // Consensus: a cell both trials settle identically is forced.
-      let dirty = null;
-      for (let i = 0; i < grid.length; i++) {
-        if (snap[i] === UNKNOWN && g1[i] !== UNKNOWN && g1[i] === g2[i]) {
-          grid[i] = g1[i];
-          if (dirty === null) dirty = [];
-          dirty.push((i / W) | 0, H + (i % W));
+      const inA1 = new Map();
+      for (let t = 0; t < a1.length; t += 2) inA1.set(a1[t], a1[t + 1]);
+      let consensus = null;
+      for (let t = mark; t < st.trailLen; t++) {
+        const idx = st.trail[t];
+        if (inA1.get(idx) === grid[idx]) {
+          if (consensus === null) consensus = [];
+          consensus.push(idx, grid[idx]);
         }
       }
-      if (dirty !== null) {
-        const s = propagate(st, dirty);
+      undo(st, mark);
+      if (consensus !== null) {
+        const lines = [];
+        const seen = new Set();
+        for (let t = 0; t < consensus.length; t += 2) {
+          const idx = consensus[t];
+          setCell(st, idx, consensus[t + 1]);
+          const r = (idx / W) | 0;
+          const c = idx % W;
+          if (!seen.has(r)) {
+            seen.add(r);
+            lines.push(r);
+          }
+          if (!seen.has(H + c)) {
+            seen.add(H + c);
+            lines.push(H + c);
+          }
+        }
+        const s = propagate(st, lines);
         if (s !== 'stuck') return s;
         moved = true;
       }
@@ -372,38 +470,27 @@ function probe(st) {
 
 // ----------------------------------------------------------------- search
 
-// The first unknown cell of the line with the fewest unknown cells
-// (rows scanned before columns, first line wins a tie), or -1.
-function branchCell(puzzle, grid) {
+// The unknown cell whose row and column hold the fewest unknowns
+// between them ('sum'), or whose fuller line is the emptiest ('max');
+// ties go to the smaller sum, then the lower index. -1 when none.
+function branchCell(puzzle, grid, mode) {
   const { width: W, height: H } = puzzle;
+  const { rowU, colU } = lineUnknowns(puzzle, grid);
   let best = -1;
-  let bestCount = Infinity;
+  let bestKey = Infinity;
+  let bestSum = Infinity;
   for (let y = 0; y < H; y++) {
-    let n = 0;
-    let first = -1;
+    if (rowU[y] === 0) continue;
+    const base = y * W;
     for (let x = 0; x < W; x++) {
-      if (grid[y * W + x] === UNKNOWN) {
-        n++;
-        if (first < 0) first = y * W + x;
+      if (grid[base + x] !== UNKNOWN) continue;
+      const sum = rowU[y] + colU[x];
+      const key = mode === 'max' ? Math.max(rowU[y], colU[x]) : sum;
+      if (key < bestKey || (key === bestKey && sum < bestSum)) {
+        bestKey = key;
+        bestSum = sum;
+        best = base + x;
       }
-    }
-    if (n > 0 && n < bestCount) {
-      bestCount = n;
-      best = first;
-    }
-  }
-  for (let x = 0; x < W; x++) {
-    let n = 0;
-    let first = -1;
-    for (let y = 0; y < H; y++) {
-      if (grid[y * W + x] === UNKNOWN) {
-        n++;
-        if (first < 0) first = y * W + x;
-      }
-    }
-    if (n > 0 && n < bestCount) {
-      bestCount = n;
-      best = first;
     }
   }
   return best;
@@ -411,45 +498,69 @@ function branchCell(puzzle, grid) {
 
 // Depth-first search. `dirty` names the lines propagation must start
 // from (all of them at the root); the grid is at a fixed point whenever
-// search branches. Probing runs at the root and at any node whose
-// unknown region is small. Returns a solved grid or null.
-function search(st, dirty, isRoot) {
+// search branches. Probing runs at any node whose unknown region is
+// small. `values` is the order cell values are tried and `mode` the
+// branching rule; solve() runs a second search with both flipped when
+// the first runs out of budget. Returns a solved grid or null.
+function search(st, dirty, values, mode) {
   let status = propagate(st, dirty);
-  if (status === 'stuck' && (isRoot || countUnknown(st.grid) <= PROBE_UNKNOWN_LIMIT)) {
+  if (status === 'stuck' && countUnknown(st.grid) <= PROBE_UNKNOWN_LIMIT) {
     status = probe(st);
   }
   if (status === 'solved') return st.grid;
   if (status !== 'stuck') return null;
   const { width: W, height: H } = st.puzzle;
-  const cell = branchCell(st.puzzle, st.grid);
-  const saved = st.grid.slice();
-  for (const value of [FILLED, EMPTY]) {
-    st.grid.set(saved);
-    st.grid[cell] = value;
-    const found = search(st, [(cell / W) | 0, H + (cell % W)], false);
+  const cell = branchCell(st.puzzle, st.grid, mode);
+  const mark = st.trailLen;
+  for (const value of values) {
+    undo(st, mark);
+    setCell(st, cell, value);
+    const found = search(st, [(cell / W) | 0, H + (cell % W)], values, mode);
     if (found) return found;
-    if (st.spent > st.budget) return null;
+    if (st.hitCap) {
+      undo(st, mark);
+      return null;
+    }
   }
-  st.grid.set(saved);
+  undo(st, mark);
   return null;
 }
 
 // Solve one puzzle: a complete grid, or the best partial grid reached
-// (unknown cells left UNKNOWN) when the budget ran out.
-function solve(puzzle) {
-  const st = makeState(puzzle);
+// (unknown cells left UNKNOWN) when the budget ran out. Also returns
+// the line solves spent, so the caller can hold the set's cap.
+function solve(puzzle, allowance) {
+  const st = makeState(puzzle, allowance);
   const all = [];
   for (let i = 0; i < puzzle.width + puzzle.height; i++) all.push(i);
-  // A snapshot after plain propagation, kept as the fallback answer: the
-  // search below may wander far from it before the budget runs out.
+  // A snapshot after plain propagation, kept as the fallback answer:
+  // the search below may wander far from it before the budget runs out.
   const status = propagate(st, all);
-  if (status === 'solved') return st.grid;
+  if (status === 'solved') return { grid: st.grid, spent: st.spent };
   const partial = st.grid.slice();
   if (status === 'stuck') {
-    const found = search(st, [], true);
-    if (found) return found;
+    let s = status;
+    if (countUnknown(st.grid) <= ROOT_PROBE_LIMIT) s = probe(st);
+    if (s === 'solved') return { grid: st.grid, spent: st.spent };
+    if (s === 'stuck') {
+      const rootMark = st.trailLen;
+      const cap = Math.min(lineBudget(puzzle), allowance);
+      // The first search gets three fifths of what is left; if it dies
+      // of that share, a second search restarts from the root
+      // deductions with the opposite value order, the other branching
+      // rule and the rest of the budget.
+      st.budget = Math.min(cap, st.spent + Math.floor(((cap - st.spent) * 3) / 5));
+      let found = search(st, [], [FILLED, EMPTY], 'sum');
+      if (!found && st.hitCap && st.spent < cap) {
+        undo(st, rootMark);
+        st.hitCap = false;
+        st.budget = cap;
+        found = search(st, [], [EMPTY, FILLED], 'max');
+      }
+      if (found) return { grid: found, spent: st.spent };
+    }
   }
-  return partial;
+  return { grid: partial, spent: st.spent };
 }
 
 // -------------------------------------------------------------------- main
@@ -457,9 +568,11 @@ function solve(puzzle) {
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+let setLeft = SET_BUDGET;
 for (const id of readdirSync(INPUT).sort()) {
   const puzzle = parsePuzzle(readFileSync(join(INPUT, id, 'puzzle.txt'), 'utf8'));
-  const grid = solve(puzzle);
+  const { grid, spent } = solve(puzzle, Math.max(setLeft, 0));
+  setLeft -= spent;
   const lines = [];
   for (let y = 0; y < puzzle.height; y++) {
     let row = '';
